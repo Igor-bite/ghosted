@@ -146,3 +146,6 @@
 "Backgrounds" = "Фоны";
 "Reactions" = "Реакции";
 "macOS video effects are on for Ghosted: %@. They load the processor and spoil the room snapshot. Click to turn them off." = "Для Ghosted включены видеоэффекты macOS: %@. Они нагружают процессор и портят снимок комнаты. Нажмите, чтобы выключить.";
+"Retake the room snapshot: it was taken with an older version and may differ in brightness." = "Переснимите комнату: снимок сделан старой версией и может отличаться по яркости.";
+"Retake the room snapshot" = "Переснимите комнату";
+"The microphone is not available right now." = "Микрофон сейчас недоступен.";

@@ -21,7 +21,11 @@ final class Pipeline {
         var hasPlate = false
         var usingVirtualBackground = false
         var plateCameraMismatch = false
+        /// Room snapshot from an older image pipeline: its tone differs slightly from the live frame.
+        var plateOutdated = false
         var targetHidden = false
+        /// No vanish/appear animation is running: `targetHidden` is what the call sees.
+        var settled = true
         var sinkConnected = false
     }
 
@@ -52,14 +56,23 @@ final class Pipeline {
     private var sm = EffectStateMachine(duration: 1.8)
     private var plate: CIImage?
     private var plateCameraID: String?
+    private var plateOutdated = false
     /// Chosen virtual background (output size, GPU-resident), replacing the room snapshot.
     private var virtualBackground: CIImage?
     private var lastPersonMask: CIImage?
     /// Last rendered frame of a resting state whose output does not depend on the camera
     /// (vanished over a virtual background or the full room snapshot). Re-sent instead of re-rendered.
     private var staticFrame: CVPixelBuffer?
+    private var lastStaticSend: TimeInterval = 0
+    /// The extension repeats the last frame at 30 fps and shows its stub only after
+    /// `VanishConstants.staleTimeout` (0.5 s): an unchanged frame needs refreshing far less often.
+    private static let staticFrameInterval: TimeInterval = 0.2
     private var running = false
     private var lastFrameTime: CMTime?
+    /// Last frame processed; frames arriving faster than the output rate are skipped.
+    private var lastAcceptedTime: CMTime?
+    /// Restore "vanished" once the virtual background arrives (the room snapshot is not needed then).
+    private var pendingRestoreHidden = false
     private var snapshot: (frame: CVPixelBuffer, mask: CVPixelBuffer, bounds: Compositor.PersonBounds)?
     private var roomFrames: [[UInt8]]?
     private var roomCompletion: ((RoomCaptureOutcome) -> Void)?
@@ -75,20 +88,29 @@ final class Pipeline {
         self.dust = dust
         converter = CameraConverter(device: compositor.device)
         if let p = store.load() {
-            plate = p.image
+            // GPU-resident: the PNG-backed image would be re-uploaded on every render.
+            plate = compositor.residentImage(p.image) ?? p.image
             plateCameraID = p.cameraID
+            plateOutdated = p.outdated
         }
-        // A virtual background arrives later via setVirtualBackground; restore against the room for now.
+        // A virtual background arrives later via setVirtualBackground; restore against the room for now
+        // and finish the restore when the background comes.
         sm.restore(vanished: restoreHidden && plate != nil)
+        pendingRestoreHidden = restoreHidden && plate == nil
         capture.onFrame = { [weak self] pb, time in self?.process(pb, time: time) }
+    }
 
+    /// While running: reconnects the sink (e.g. after the extension restarted) and refreshes status.
+    /// Not needed while stopped, so it does not wake the app then.
+    private func startReconnectTimer() {
+        guard reconnectTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: capture.frameQueue)
-        t.schedule(deadline: .now() + 0.5, repeating: 1.0)
+        t.schedule(deadline: .now() + 1, repeating: 1.0, leeway: .milliseconds(200))
         t.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, self.running else { return }
             // Keep the extension's sink stream open only while frames flow: an open sink makes the
             // extension poll for frames continuously.
-            if self.running && !self.sink.isConnected { self.sink.connect() }
+            if !self.sink.isConnected { self.sink.connect() }
             self.debugDump = UserDefaults.standard.bool(forKey: "debugDump")
             self.publishStatus()
         }
@@ -113,16 +135,24 @@ final class Pipeline {
             guard run != self.running else { return }
             self.running = run
             self.lastFrameTime = nil
+            self.lastAcceptedTime = nil
             if run {
                 self.sink.connect()
                 self.capture.start()
+                self.startReconnectTimer()
             } else {
+                self.reconnectTimer?.cancel()
+                self.reconnectTimer = nil
                 self.capture.stop()
                 self.sink.disconnect()
                 // Nobody sees the animation: settle into the target state.
                 self.sm.restore(vanished: self.sm.targetHidden)
                 self.snapshot = nil
                 self.staticFrame = nil
+                self.lastPersonMask = nil
+                self.compositor.releaseMemory()
+                self.converter?.flushCaches()
+                self.dust.flushCaches()
             }
             self.publishStatus()
         }
@@ -146,6 +176,8 @@ final class Pipeline {
             self.virtualBackground = ci
             self.lastPersonMask = nil
             self.staticFrame = nil
+            if self.pendingRestoreHidden, ci != nil { self.sm.restore(vanished: true) }
+            self.pendingRestoreHidden = false
             if ci == nil && self.plate == nil && self.sm.targetHidden { self.sm.restore(vanished: false) }
             self.publishStatus()
         }
@@ -156,6 +188,7 @@ final class Pipeline {
             self.store.delete()
             self.plate = nil
             self.plateCameraID = nil
+            self.plateOutdated = false
             self.staticFrame = nil
             self.sm.restore(vanished: false)
             self.publishStatus()
@@ -193,6 +226,9 @@ final class Pipeline {
 
     private func process(_ frame: CVPixelBuffer, time: CMTime) {
         guard running else { return }
+        // Backstop for cameras that ignore the 30 fps cap: skip frames the virtual camera cannot show.
+        if let last = lastAcceptedTime, (time - last).seconds < 0.75 / Double(VanishConstants.fps) { return }
+        lastAcceptedTime = time
         let dt = lastFrameTime.map { min(max((time - $0).seconds, 0), 0.1) } ?? 0
         lastFrameTime = time
         let before = sm.phase
@@ -212,7 +248,9 @@ final class Pipeline {
         // The camera keeps running only for the gesture trigger and a quick appear; its frame is
         // converted only when one of those needs it.
         if sm.phase == .vanished, virtualBackground != nil || (plate != nil && !config.hybridRoom) {
+            var fresh = false
             if staticFrame == nil, let b = compositor.makeBuffer() {
+                fresh = true
                 if let bg = virtualBackground {
                     compositor.render(bg, into: b)
                 } else if let plate {
@@ -222,13 +260,20 @@ final class Pipeline {
             }
             if let staticFrame {
                 let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
-                sink.send(staticFrame, time: hostTime)
-                onFrame?(staticFrame)
+                if fresh || hostTime.seconds - lastStaticSend >= Self.staticFrameInterval {
+                    sink.send(staticFrame, time: hostTime)
+                    onFrame?(staticFrame)
+                    lastStaticSend = hostTime.seconds
+                }
                 var converted: CVPixelBuffer?
-                runCameraConsumers(now: hostTime.seconds) {
-                    if converted == nil { converted = self.cameraFrame(frame) }
+                func camera() -> CVPixelBuffer? {
+                    if converted == nil { converted = cameraFrame(frame) }
                     return converted
                 }
+                if debugDump, virtualBackground == nil, let plate, let cb = camera() {
+                    dumpIfNeeded(live: CIImage(cvPixelBuffer: cb), mask: nil, plate: plate, out: staticFrame)
+                }
+                runCameraConsumers(now: hostTime.seconds, frame: camera)
                 return
             }
         }
@@ -374,8 +419,9 @@ final class Pipeline {
                                                        cameraID: cameraID, segmenter: PersonSegmenter())
             self.queue.async {
                 if let newPlate {
-                    self.plate = newPlate.image
+                    self.plate = self.compositor.residentImage(newPlate.image) ?? newPlate.image
                     self.plateCameraID = newPlate.cameraID
+                    self.plateOutdated = false
                     self.staticFrame = nil
                     self.compositor.resetGain()
                 }
@@ -422,7 +468,9 @@ final class Pipeline {
                        usingVirtualBackground: virtualBackground != nil,
                        plateCameraMismatch: virtualBackground == nil && plate != nil && plateCameraID != nil && !(plateCameraID ?? "").isEmpty
                            && capture.currentDeviceID != nil && plateCameraID != capture.currentDeviceID,
+                       plateOutdated: virtualBackground == nil && plate != nil && plateOutdated,
                        targetHidden: sm.targetHidden,
+                       settled: !sm.isAnimating,
                        sinkConnected: sink.isConnected)
         guard s != lastStatus else { return }
         lastStatus = s

@@ -14,9 +14,25 @@ final class PreviewSink: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: CVPixelBuffer?
     private var scheduled = false
+    private var active = false
+
+    /// Frames are shown only while the Studio is open; otherwise `push` returns at once instead of
+    /// hopping to the main thread 30 times a second during every call.
+    var isActive: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return active }
+        set {
+            lock.lock()
+            active = newValue
+            if !newValue { pending = nil }
+            lock.unlock()
+            // Do not flash the last frame of an earlier session when the Studio opens again.
+            if !newValue { DispatchQueue.main.async { self.layer.contents = nil } }
+        }
+    }
 
     func push(_ pb: CVPixelBuffer) {
         lock.lock()
+        guard active else { lock.unlock(); return }
         pending = pb
         let needSchedule = !scheduled
         scheduled = true

@@ -33,7 +33,13 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private let output = AVCaptureVideoDataOutput()
     private let sessionQueue = DispatchQueue(label: "vanish.capture.session")
     private var input: AVCaptureDeviceInput?
-    private(set) var currentDevice: AVCaptureDevice?
+    /// Written on `sessionQueue`, read from the frame queue and the main thread.
+    private(set) var currentDevice: AVCaptureDevice? {
+        get { deviceLock.lock(); defer { deviceLock.unlock() }; return _currentDevice }
+        set { deviceLock.lock(); _currentDevice = newValue; deviceLock.unlock() }
+    }
+    private var _currentDevice: AVCaptureDevice?
+    private let deviceLock = NSLock()
     private var observers: [NSObjectProtocol] = []
 
     override init() {
@@ -127,7 +133,11 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     func start() {
         sessionQueue.async { [self] in
             if input == nil { selectSync() }
-            if !session.isRunning { session.startRunning() }
+            if !session.isRunning {
+                session.startRunning()
+                // Starting may re-apply the preset's frame rate: cap again once running.
+                if let device = currentDevice { Self.capFrameRate(device) }
+            }
         }
     }
 
@@ -170,16 +180,21 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     // MARK: System video effects
 
-    /// macOS video effects the user turned on for this app in Control Center → Video Effects.
-    /// They run on every captured frame (face/body detection, person segmentation, relighting) and
-    /// cost more than the whole Ghosted pipeline; they also alter the frame the room snapshot is matched to.
-    /// Apps cannot switch them off, only show the system panel.
-    static func enabledSystemEffects() -> [SystemVideoEffect] {
+    /// macOS video effects the user turned on for this app in Control Center → Video Effects that the
+    /// current camera format actually runs. They process every captured frame (face/body detection,
+    /// person segmentation, relighting) and cost more than the whole Ghosted pipeline; they also alter
+    /// the frame the room snapshot is matched to. Apps cannot switch them off, only show the system panel.
+    func activeSystemEffects() -> [SystemVideoEffect] {
+        guard let format = currentDevice?.activeFormat else { return [] }
         var out: [SystemVideoEffect] = []
-        if AVCaptureDevice.isPortraitEffectEnabled { out.append(.portrait) }
-        if AVCaptureDevice.isStudioLightEnabled { out.append(.studioLight) }
-        if #available(macOS 15.0, *), AVCaptureDevice.isBackgroundReplacementEnabled { out.append(.backgrounds) }
-        if #available(macOS 14.0, *), AVCaptureDevice.reactionEffectGesturesEnabled { out.append(.reactions) }
+        if AVCaptureDevice.isPortraitEffectEnabled && format.isPortraitEffectSupported { out.append(.portrait) }
+        if AVCaptureDevice.isStudioLightEnabled && format.isStudioLightSupported { out.append(.studioLight) }
+        if #available(macOS 15.0, *), AVCaptureDevice.isBackgroundReplacementEnabled && format.isBackgroundReplacementSupported {
+            out.append(.backgrounds)
+        }
+        if #available(macOS 14.0, *), AVCaptureDevice.reactionEffectGesturesEnabled && format.reactionEffectsSupported {
+            out.append(.reactions)
+        }
         return out
     }
 

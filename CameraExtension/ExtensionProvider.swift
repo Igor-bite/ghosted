@@ -61,7 +61,10 @@ final class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
     // Guarded by `queue`.
     private var latestFrame: CVPixelBuffer?
     private var watchdog = FrameWatchdog(timeout: VanishConstants.staleTimeout)
-    private var sourceClients: [UUID: String] = [:]
+    /// Source stream starts minus stops. Counted, not keyed by client: CMIO reports stops without
+    /// saying which client stopped, and a per-client map got stuck above zero after two apps
+    /// overlapped, keeping the Ghosted app (and the physical camera) running with nobody watching.
+    private var streamingCount = 0
     private var lastClientSigningID: String?
 
     override init() {
@@ -110,7 +113,7 @@ final class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
             props.model = VanishConstants.deviceModel
         }
         if properties.contains(clientsProperty) {
-            let info = queue.sync { ClientInfo(count: sourceClients.count, signingID: lastClientSigningID) }
+            let info = queue.sync { ClientInfo(count: streamingCount, signingID: lastClientSigningID) }
             props.setPropertyState(CMIOExtensionPropertyState(value: info.encoded as NSString), forProperty: clientsProperty)
         }
         return props
@@ -122,8 +125,7 @@ final class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     fileprivate func sourceStarted(client: CMIOExtensionClient?) {
         queue.sync {
-            let id = client?.clientID ?? UUID()
-            sourceClients[id] = client?.signingID ?? ""
+            streamingCount += 1
             if let s = client?.signingID, !s.isEmpty { lastClientSigningID = s }
             if timer == nil { startTimer() }
         }
@@ -132,24 +134,18 @@ final class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     fileprivate func sourceStopped(client: CMIOExtensionClient?) {
         queue.sync {
-            if let id = client?.clientID {
-                sourceClients[id] = nil
-            } else {
-                sourceClients.removeAll()
-            }
-            if sourceClients.isEmpty {
+            streamingCount = max(0, streamingCount - 1)
+            if streamingCount == 0 {
                 timer?.cancel()
                 timer = nil
                 lastClientSigningID = nil
-            } else {
-                lastClientSigningID = sourceClients.values.first(where: { !$0.isEmpty })
             }
         }
         publishClients()
     }
 
     private func publishClients() {
-        let info = queue.sync { ClientInfo(count: sourceClients.count, signingID: lastClientSigningID) }
+        let info = queue.sync { ClientInfo(count: streamingCount, signingID: lastClientSigningID) }
         device.notifyPropertiesChanged([clientsProperty: CMIOExtensionPropertyState(value: info.encoded as NSString as AnyObject)])
     }
 
@@ -191,6 +187,15 @@ final class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
     }
 
     // MARK: Sink
+
+    /// The app stopped feeding: forget its last frame (it may show the person) and fall back to the stub
+    /// at once, so a later session never starts with it.
+    fileprivate func sinkStopped() {
+        queue.async {
+            self.latestFrame = nil
+            self.watchdog = FrameWatchdog(timeout: VanishConstants.staleTimeout)
+        }
+    }
 
     fileprivate func receive(_ sampleBuffer: CMSampleBuffer) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -260,7 +265,11 @@ final class SinkStream: NSObject, CMIOExtensionStreamSource {
     private let format: CMIOExtensionStreamFormat
     private unowned let owner: ExtensionDeviceSource
     private var client: CMIOExtensionClient?
+    /// Consume loop state, confined to `consumeQueue`. `generation` ends a loop left over from a
+    /// previous start when the stream is stopped and started again quickly.
+    private let consumeQueue = DispatchQueue(label: "vanish.extension.sink", qos: .userInteractive)
     private var running = false
+    private var generation = 0
 
     init(format: CMIOExtensionStreamFormat, owner: ExtensionDeviceSource) {
         self.format = format
@@ -299,17 +308,31 @@ final class SinkStream: NSObject, CMIOExtensionStreamSource {
     }
 
     func startStream() throws {
-        running = true
-        consumeNext()
+        let client = client
+        consumeQueue.async {
+            self.running = true
+            self.generation += 1
+            self.consumeNext(client: client, generation: self.generation, misses: 0)
+        }
     }
 
     func stopStream() throws {
-        running = false
+        consumeQueue.async {
+            self.running = false
+            self.generation += 1
+        }
+        owner.sinkStopped()
     }
 
-    private func consumeNext() {
-        guard running, let client else { return }
-        stream.consumeSampleBuffer(from: client) { [weak self] sampleBuffer, sequenceNumber, _, _, error in
+    /// Frames arrive every ~33 ms (30 fps). After one, wait most of a frame before asking again
+    /// instead of polling right away; while waiting for a late one, poll every few ms, backing off
+    /// to 50 ms when the app stops feeding without closing the stream (e.g. it crashed).
+    private static let afterFrameMs = 28
+    private static func retryMs(misses: Int) -> Int { misses <= 4 ? 4 : min(50, 4 * (misses - 3)) }
+
+    private func consumeNext(client: CMIOExtensionClient?, generation: Int, misses: Int) {
+        guard running, generation == self.generation, let client else { return }
+        stream.consumeSampleBuffer(from: client) { [weak self] sampleBuffer, sequenceNumber, _, hasMore, error in
             guard let self else { return }
             if let sampleBuffer {
                 self.owner.receive(sampleBuffer)
@@ -320,11 +343,11 @@ final class SinkStream: NSObject, CMIOExtensionStreamSource {
             } else if let error {
                 log.debug("Sink consume error: \(error.localizedDescription, privacy: .public)")
             }
-            // Keep pulling; a short delay on error avoids a hot loop when no client is feeding.
-            if sampleBuffer == nil {
-                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(10)) { self.consumeNext() }
-            } else {
-                self.consumeNext()
+            let got = sampleBuffer != nil
+            let misses = got ? 0 : misses + 1
+            let delayMs = got ? (hasMore ? 0 : Self.afterFrameMs) : Self.retryMs(misses: misses)
+            self.consumeQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+                self.consumeNext(client: client, generation: generation, misses: misses)
             }
         }
     }

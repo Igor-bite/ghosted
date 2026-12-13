@@ -103,6 +103,8 @@ struct StudioView: View {
                 hudChip(Text("No room snapshot"), systemImage: "camera.viewfinder", tint: .orange)
             } else if model.status.plateCameraMismatch {
                 hudChip(Text("Room taken with another camera"), systemImage: "exclamationmark.triangle.fill", tint: .orange)
+            } else if model.status.plateOutdated {
+                hudChip(Text("Retake the room snapshot"), systemImage: "exclamationmark.triangle.fill", tint: .orange)
             } else {
                 hudChip(Text("Room ready"), systemImage: "checkmark.circle.fill", tint: .green)
             }

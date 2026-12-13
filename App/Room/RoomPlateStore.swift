@@ -9,7 +9,14 @@ final class RoomPlateStore {
     struct Plate {
         let image: CIImage
         let cameraID: String?
+        /// Taken before camera frames were converted without colour management (0.2.x): its tone no
+        /// longer matches the live image exactly, so the user is asked to retake it.
+        var outdated = false
     }
+
+    /// Version of the camera image pipeline a snapshot was taken with (stored in room.json).
+    /// 2: native YCbCr converted on the GPU without colour management.
+    static let pipelineVersion = "2"
 
     enum CaptureResult {
         case ok
@@ -31,7 +38,7 @@ final class RoomPlateStore {
     func load() -> Plate? {
         guard let img = CIImage(contentsOf: imageURL) else { return nil }
         let meta = (try? Data(contentsOf: metaURL)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }
-        return Plate(image: img, cameraID: meta?["cameraID"])
+        return Plate(image: img, cameraID: meta?["cameraID"], outdated: meta?["pipeline"] != Self.pipelineVersion)
     }
 
     func delete() {
@@ -79,7 +86,7 @@ final class RoomPlateStore {
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try png.write(to: imageURL, options: .atomic)
-            let meta = ["cameraID": cameraID ?? ""]
+            let meta = ["cameraID": cameraID ?? "", "pipeline": Self.pipelineVersion]
             try JSONEncoder().encode(meta).write(to: metaURL, options: .atomic)
         } catch {
             return (.failed, nil)

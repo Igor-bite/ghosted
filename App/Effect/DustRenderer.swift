@@ -75,12 +75,13 @@ final class DustRenderer {
 
     /// `progress`: 0 = person intact, 1 = fully dust.
     func render(_ inputs: Inputs, style: Style, progress: Float, into output: CVPixelBuffer) {
-        guard let live = texture(inputs.live, .bgra8Unorm),
-              let room = texture(inputs.room, .bgra8Unorm),
-              let mask = texture(inputs.mask, .r8Unorm),
-              let snap = texture(inputs.snapshot, .bgra8Unorm),
-              let snapMask = texture(inputs.snapshotMask, .r8Unorm),
-              let out = texture(output, .bgra8Unorm),
+        // The CVMetalTexture wrappers must outlive the GPU work on their textures (released after the wait).
+        let refs = [texture(inputs.live, .bgra8Unorm), texture(inputs.room, .bgra8Unorm), texture(inputs.mask, .r8Unorm),
+                    texture(inputs.snapshot, .bgra8Unorm), texture(inputs.snapshotMask, .r8Unorm), texture(output, .bgra8Unorm)]
+        defer { withExtendedLifetime(refs) {} }
+        let textures = refs.map { $0.flatMap(CVMetalTextureGetTexture) }
+        guard let live = textures[0], let room = textures[1], let mask = textures[2],
+              let snap = textures[3], let snapMask = textures[4], let out = textures[5],
               let cmd = queue.makeCommandBuffer() else { return }
 
         let w = CVPixelBufferGetWidth(output), h = CVPixelBufferGetHeight(output)
@@ -121,12 +122,17 @@ final class DustRenderer {
         cmd.waitUntilCompleted()
     }
 
-    private func texture(_ pb: CVPixelBuffer, _ format: MTLPixelFormat) -> MTLTexture? {
+    private func texture(_ pb: CVPixelBuffer, _ format: MTLPixelFormat) -> CVMetalTexture? {
         guard let cache = textureCache else { return nil }
         var tex: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, format,
                                                   CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), 0, &tex)
-        return tex.flatMap(CVMetalTextureGetTexture)
+        return tex
+    }
+
+    /// Drops cached texture wrappers (and the IOSurfaces they keep alive) while the camera is off.
+    func flushCaches() {
+        if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
 }
 

@@ -20,8 +20,9 @@ final class Compositor {
             .outputColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
             .cacheIntermediates: false,
         ])
-        bgraPool = Self.makePool(format: kCVPixelFormatType_32BGRA, size: size, min: 12)
-        maskPool = Self.makePool(format: kCVPixelFormatType_OneComponent8, size: size, min: 6)
+        // Pools grow on demand; a small minimum keeps less memory pinned after an animation.
+        bgraPool = Self.makePool(format: kCVPixelFormatType_32BGRA, size: size, min: 4)
+        maskPool = Self.makePool(format: kCVPixelFormatType_OneComponent8, size: size, min: 2)
     }
 
     private static func makePool(format: OSType, size: CGSize, min: Int) -> CVPixelBufferPool? {
@@ -46,6 +47,13 @@ final class Compositor {
         return pb
     }
 
+    /// Camera off: return pooled buffers beyond the minimum and Core Image's caches to the system.
+    func releaseMemory() {
+        if let bgraPool { CVPixelBufferPoolFlush(bgraPool, .excessBuffers) }
+        if let maskPool { CVPixelBufferPoolFlush(maskPool, .excessBuffers) }
+        ciContext.clearCaches()
+    }
+
     func makeMaskBuffer() -> CVPixelBuffer? {
         guard let maskPool else { return nil }
         var pb: CVPixelBuffer?
@@ -54,8 +62,11 @@ final class Compositor {
     }
 
     /// Camera frame → 1280×720 CIImage (center crop, aspect fill). Origin at (0,0).
+    /// Fallback for frames `CameraConverter` cannot take. No colour management, like the converter:
+    /// otherwise Core Image would map the camera's BT.709 tone curve to sRGB and the two paths
+    /// (and room snapshots taken with either) would differ in brightness.
     func outputImage(from cameraFrame: CVPixelBuffer) -> CIImage {
-        let img = CIImage(cvPixelBuffer: cameraFrame)
+        let img = CIImage(cvPixelBuffer: cameraFrame, options: [.colorSpace: NSNull()])
         let src = img.extent.size
         // CIImage origin is bottom-left; aspectFillRect is symmetric so the centered crop is identical.
         let crop = aspectFillRect(source: src, target: size)
@@ -118,6 +129,11 @@ final class Compositor {
 
     /// Uploads a CGImage once into an IOSurface-backed buffer so per-frame use costs no CPU→GPU copy.
     func residentImage(_ image: CGImage) -> CIImage? {
+        residentImage(CIImage(cgImage: image))
+    }
+
+    /// Same for any image (e.g. the room snapshot decoded from PNG), stretched to the output size.
+    func residentImage(_ src: CIImage) -> CIImage? {
         var pb: CVPixelBuffer?
         let attrs: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
@@ -125,7 +141,6 @@ final class Compositor {
         ]
         guard CVPixelBufferCreate(kCFAllocatorDefault, Int(size.width), Int(size.height), kCVPixelFormatType_32BGRA,
                                   attrs as CFDictionary, &pb) == kCVReturnSuccess, let pb else { return nil }
-        let src = CIImage(cgImage: image)
         let fitted = src.transformed(by: CGAffineTransform(scaleX: size.width / src.extent.width,
                                                            y: size.height / src.extent.height))
         render(fitted, into: pb)

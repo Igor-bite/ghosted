@@ -122,6 +122,11 @@ struct MenuView: View {
                 Callout(text: "Room snapshot was taken with another camera.")
             }
             .buttonStyle(.plain)
+        } else if model.status.plateOutdated {
+            Button { open(.studio) } label: {
+                Callout(text: "Retake the room snapshot: it was taken with an older version and may differ in brightness.")
+            }
+            .buttonStyle(.plain)
         }
     }
 

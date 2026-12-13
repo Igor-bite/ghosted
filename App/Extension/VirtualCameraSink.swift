@@ -48,6 +48,8 @@ final class VirtualCameraSink {
             log.error("CMIOStreamCopyBufferQueue failed: \(status)")
             return false
         }
+        // A frame left over from the previous session must never reach a new call.
+        Self.drain(q)
         let start = CMIODeviceStartStream(device, sink)
         guard start == noErr else {
             log.error("CMIODeviceStartStream failed: \(start)")
@@ -61,12 +63,20 @@ final class VirtualCameraSink {
     }
 
     func disconnect() {
+        if let queue { Self.drain(queue) }
         if let deviceID, let sinkStreamID {
             CMIODeviceStopStream(deviceID, sinkStreamID)
         }
         deviceID = nil
         sinkStreamID = nil
         queue = nil
+    }
+
+    /// Releases every sample still waiting in the sink queue (enqueued retained by `send`).
+    private static func drain(_ queue: CMSimpleQueue) {
+        while let element = CMSimpleQueueDequeue(queue) {
+            Unmanaged<CMSampleBuffer>.fromOpaque(element).release()
+        }
     }
 
     /// Enqueues a frame; drops it if the extension has not consumed the previous one.

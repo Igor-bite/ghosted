@@ -31,7 +31,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var devicePresent = false
     @Published private(set) var cameras: [CameraInfo] = []
     @Published private(set) var cameraAuthorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-    @Published var previewOpen = false { didSet { updateDemand() } }
+    @Published var previewOpen = false {
+        didSet {
+            preview.isActive = previewOpen
+            updateDemand()
+        }
+    }
     /// Selected tab of the main window.
     @Published var mainTab: MainTab = .studio
     @Published private(set) var roomCapture: RoomCaptureState = .idle
@@ -46,6 +51,7 @@ final class AppModel: ObservableObject {
     private var hotKey: HotKey?
     private let snap = SnapDetector()
     private var pollTimer: Timer?
+    private var cameraWatcher: CameraWatcher?
     private var cancellables: Set<AnyCancellable> = []
     private var messageTask: Task<Void, Never>?
     private let notifier = StateNotifier()
@@ -64,7 +70,8 @@ final class AppModel: ObservableObject {
             let wasRunning = self.status.running
             self.status = s
             if self.settings.lastHidden != s.targetHidden { self.settings.lastHidden = s.targetHidden }
-            self.announceStateIfChanged(hidden: s.targetHidden)
+            // Announce the resting state, not the start of the animation.
+            if s.settled { self.announceStateIfChanged(hidden: s.targetHidden) }
             if wasRunning != s.running {
                 self.updateSnap()
                 self.refreshSystemEffects()
@@ -91,9 +98,15 @@ final class AppModel: ObservableObject {
         refreshCameras()
         refreshRoomThumbnail()
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        // Call apps opening or closing Ghosted Camera arrive as CMIO notifications; the timer is only a
+        // fallback (and refreshes settings that change in System Settings).
+        cameraWatcher = CameraWatcher { [weak self] in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+        pollTimer?.tolerance = 1
         poll()
         // Keep the installed camera extension in step with this app: after an update the old one stays
         // active until an activation request is made. macOS replaces it only if the bundled version differs.
@@ -286,7 +299,7 @@ final class AppModel: ObservableObject {
     /// (the user may switch them off in Control Center at any time).
     private func refreshSystemEffects() {
         guard status.running else { return }
-        let e = CameraCapture.enabledSystemEffects()
+        let e = pipeline?.capture.activeSystemEffects() ?? []
         guard e != systemEffects else { return }
         systemEffects = e
         log.info("System video effects on: \(e.map(\.rawValue).joined(separator: ","), privacy: .public)")
@@ -296,8 +309,6 @@ final class AppModel: ObservableObject {
     private static var micAuthorized: Bool {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-
-    private var pollCount = 0
 
     /// Assigning a @Published property re-renders every view that observes the model, even when
     /// the value is the same: only assign on change.
@@ -309,12 +320,8 @@ final class AppModel: ObservableObject {
         if c != clients { clients = c }
         let authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         if authorized != cameraAuthorized { cameraAuthorized = authorized }
-        // Login item status is an XPC round trip and changes only from System Settings: check every 5 s.
-        if pollCount % 5 == 0 {
-            let login = SMAppService.mainApp.status == .enabled
-            if login != launchAtLogin { launchAtLogin = login }
-        }
-        pollCount += 1
+        let login = SMAppService.mainApp.status == .enabled
+        if login != launchAtLogin { launchAtLogin = login }
         refreshSystemEffects()
         updateDemand()
     }

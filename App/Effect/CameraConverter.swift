@@ -81,6 +81,11 @@ final class CameraConverter {
         return cmd.status == .completed
     }
 
+    /// Drops cached texture wrappers (and the IOSurfaces they keep alive) while the camera is off.
+    func flushCaches() {
+        if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
+    }
+
     /// Range scaling and YCbCr→RGB matrix from the frame's attachments (BT.709 when untagged; BT.601 for SD).
     private static func colourParams(for frame: CVPixelBuffer, fullRange: Bool) -> Params {
         let matrix = CVBufferCopyAttachment(frame, kCVImageBufferYCbCrMatrixKey, nil) as? String
