@@ -1,6 +1,6 @@
 cask "ghosted" do
-  version "0.2.1"
-  sha256 "739b357dd7cb60fac1b97c900aee124385ed49adf880faf9794171a85b1c127b"
+  version "0.3.0"
+  sha256 "4bc6522c86cfa48c561e7358d909bae4ea467b4f8a766e406d2197d623e67446"
 
   url "https://github.com/Igor-bite/ghosted/releases/download/v#{version}/Ghosted-#{version}.zip"
   name "Ghosted"
