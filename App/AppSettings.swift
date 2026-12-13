@@ -58,6 +58,8 @@ final class AppSettings: ObservableObject {
     @Published var vSignEnabled: Bool { didSet { d.set(vSignEnabled, forKey: "vSignEnabled") } }
     @Published var onboardingDone: Bool { didSet { d.set(onboardingDone, forKey: "onboardingDone") } }
     @Published var lastHidden: Bool { didSet { d.set(lastHidden, forKey: "lastHidden") } }
+    /// Post a notification when the user vanishes or appears.
+    @Published var notifyStateChanges: Bool { didSet { d.set(notifyStateChanges, forKey: "notifyStateChanges") } }
     @Published var shortcut: Shortcut {
         didSet { d.set(try? JSONEncoder().encode(shortcut), forKey: "shortcut") }
     }
@@ -72,6 +74,7 @@ final class AppSettings: ObservableObject {
             "vSignEnabled": false,
             "onboardingDone": false,
             "lastHidden": false,
+            "notifyStateChanges": true,
         ])
         cameraID = d.string(forKey: "cameraID")
         if let raw = d.string(forKey: "effectStyle"), let style = EffectStyle(rawValue: raw) {
@@ -88,6 +91,7 @@ final class AppSettings: ObservableObject {
         vSignEnabled = d.bool(forKey: "vSignEnabled")
         onboardingDone = d.bool(forKey: "onboardingDone")
         lastHidden = d.bool(forKey: "lastHidden")
+        notifyStateChanges = d.bool(forKey: "notifyStateChanges")
         if let data = d.data(forKey: "shortcut"), let s = try? JSONDecoder().decode(Shortcut.self, from: data), s.isAllowed {
             shortcut = s
         } else {

@@ -4,12 +4,26 @@ import os.log
 
 private let log = Logger(subsystem: "com.vanishcam.Vanish", category: "capture")
 
+enum SystemVideoEffect: String {
+    case portrait, studioLight, backgrounds, reactions
+
+    var title: String {
+        switch self {
+        case .portrait: return String(localized: "Portrait")
+        case .studioLight: return String(localized: "Studio Light")
+        case .backgrounds: return String(localized: "Backgrounds")
+        case .reactions: return String(localized: "Reactions")
+        }
+    }
+}
+
 struct CameraInfo: Identifiable, Hashable {
     let id: String   // AVCaptureDevice.uniqueID
     let name: String
 }
 
-/// Physical camera capture. Delivers BGRA frames on `frameQueue`.
+/// Physical camera capture. Delivers frames on `frameQueue` in the camera's native bi-planar YCbCr
+/// when available (converted on the GPU by `CameraConverter`), else BGRA.
 final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let frameQueue = DispatchQueue(label: "vanish.capture.frames", qos: .userInteractive)
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
@@ -24,7 +38,10 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     override init() {
         super.init()
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        // Native YCbCr skips AVFoundation's own per-frame conversion to BGRA.
+        let format = CameraConverter.supportedFormats.first { output.availableVideoPixelFormatTypes.contains($0) }
+            ?? kCVPixelFormatType_32BGRA
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: frameQueue)
         if session.canAddOutput(output) { session.addOutput(output) }
@@ -99,6 +116,7 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 session.sessionPreset = .high
             }
             session.commitConfiguration()
+            if let device = currentDevice { Self.capFrameRate(device) }
         }
     }
 
@@ -131,6 +149,42 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
         if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
         session.commitConfiguration()
+        Self.capFrameRate(device)
+    }
+
+    /// The virtual camera runs at `VanishConstants.fps`: frames above that are rendered and then dropped.
+    /// Continuity Camera and some USB cameras deliver 60 fps by default, which doubles the work.
+    private static func capFrameRate(_ device: AVCaptureDevice) {
+        let target = CMTime(value: 1, timescale: VanishConstants.fps)
+        let fps = Double(VanishConstants.fps)
+        guard device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= fps && fps <= $0.maxFrameRate })
+        else { return }
+        do {
+            try device.lockForConfiguration()
+            device.activeVideoMinFrameDuration = target
+            device.unlockForConfiguration()
+        } catch {
+            log.debug("Cannot cap frame rate: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    // MARK: System video effects
+
+    /// macOS video effects the user turned on for this app in Control Center → Video Effects.
+    /// They run on every captured frame (face/body detection, person segmentation, relighting) and
+    /// cost more than the whole Ghosted pipeline; they also alter the frame the room snapshot is matched to.
+    /// Apps cannot switch them off, only show the system panel.
+    static func enabledSystemEffects() -> [SystemVideoEffect] {
+        var out: [SystemVideoEffect] = []
+        if AVCaptureDevice.isPortraitEffectEnabled { out.append(.portrait) }
+        if AVCaptureDevice.isStudioLightEnabled { out.append(.studioLight) }
+        if #available(macOS 15.0, *), AVCaptureDevice.isBackgroundReplacementEnabled { out.append(.backgrounds) }
+        if #available(macOS 14.0, *), AVCaptureDevice.reactionEffectGesturesEnabled { out.append(.reactions) }
+        return out
+    }
+
+    static func showSystemEffectsPanel() {
+        AVCaptureDevice.showSystemUserInterface(.videoEffects)
     }
 
     /// Lock exposure & white balance (best effort) so the room snapshot keeps matching the live frame.

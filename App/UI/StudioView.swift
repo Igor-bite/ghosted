@@ -19,6 +19,15 @@ struct StudioView: View {
                                 hudChip(Text("Vanished"), systemImage: "sparkles", tint: Brand.violet)
                             }
                         }
+                        if !model.systemEffects.isEmpty {
+                            Button { model.showSystemEffectsPanel() } label: {
+                                SystemEffectsCallout(effects: model.systemEffects)
+                                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .environment(\.colorScheme, .dark)
+                            }
+                            .buttonStyle(.plain)
+                            .frame(maxWidth: 460)
+                        }
                         Spacer()
                     }
                     .padding(12)

@@ -3,8 +3,10 @@ import AVFoundation
 import ImageIO
 import Combine
 import ServiceManagement
-import UserNotifications
 import VanishCore
+import os.log
+
+private let log = Logger(subsystem: "com.vanishcam.Vanish", category: "app")
 
 /// Coordinates settings, the extension, the pipeline and triggers. Main actor.
 @MainActor
@@ -38,12 +40,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var hotKeyFailed = false
     /// Thumbnail of the captured empty room, if any.
     @Published private(set) var roomThumbnail: NSImage?
+    /// macOS video effects turned on for Ghosted (Control Center → Video Effects). See CameraCapture.
+    @Published private(set) var systemEffects: [SystemVideoEffect] = []
 
     private var hotKey: HotKey?
     private let snap = SnapDetector()
     private var pollTimer: Timer?
     private var cancellables: Set<AnyCancellable> = []
     private var messageTask: Task<Void, Never>?
+    private let notifier = StateNotifier()
+    /// Last vanished/present state the user was told about (nil until the pipeline reports).
+    private var announcedHidden: Bool?
 
     private init() {
         pipeline = Pipeline(restoreHidden: settings.lastHidden)
@@ -51,10 +58,17 @@ final class AppModel: ObservableObject {
             message = String(localized: "Metal is not available on this Mac.")
             return
         }
+        announcedHidden = settings.lastHidden
         pipeline.onStatus = { [weak self] s in
             guard let self else { return }
+            let wasRunning = self.status.running
             self.status = s
             if self.settings.lastHidden != s.targetHidden { self.settings.lastHidden = s.targetHidden }
+            self.announceStateIfChanged(hidden: s.targetHidden)
+            if wasRunning != s.running {
+                self.updateSnap()
+                self.refreshSystemEffects()
+            }
         }
         pipeline.onNeedsRoomPlate = { [weak self] in
             self?.flash(String(localized: "Capture the empty room first."))
@@ -232,11 +246,50 @@ final class AppModel: ObservableObject {
             hotKeyFailed = hotKey == nil
         }
         snap.threshold = settings.snapThreshold
-        if settings.snapEnabled && Self.micAuthorized && !snap.isRunning {
+        updateSnap()
+    }
+
+    /// The sound classifier runs on every microphone buffer: listen only while the camera is in use
+    /// (a call or the Studio preview), not all the time the app sits in the menu bar.
+    private func updateSnap() {
+        let wanted = settings.snapEnabled && Self.micAuthorized && status.running
+        if wanted && !snap.isRunning {
             do { try snap.start() } catch { flash(error.localizedDescription) }
-        } else if !settings.snapEnabled && snap.isRunning {
+        } else if !wanted && snap.isRunning {
             snap.stop()
         }
+    }
+
+    // MARK: State notifications
+
+    /// Tells the user when they vanish or appear, so a shortcut or gesture pressed during a call
+    /// is confirmed even when Ghosted is not on screen.
+    private func announceStateIfChanged(hidden: Bool) {
+        guard announcedHidden != hidden else { return }
+        announcedHidden = hidden
+        guard settings.notifyStateChanges else { return }
+        notifier.post(hidden: hidden)
+    }
+
+    func setNotifyStateChanges(_ on: Bool) {
+        settings.notifyStateChanges = on
+        if on { notifier.requestAuthorization() }
+    }
+
+    // MARK: System video effects
+
+    func showSystemEffectsPanel() {
+        CameraCapture.showSystemEffectsPanel()
+    }
+
+    /// Effects only matter while the camera runs; reading them then keeps the warning current
+    /// (the user may switch them off in Control Center at any time).
+    private func refreshSystemEffects() {
+        guard status.running else { return }
+        let e = CameraCapture.enabledSystemEffects()
+        guard e != systemEffects else { return }
+        systemEffects = e
+        log.info("System video effects on: \(e.map(\.rawValue).joined(separator: ","), privacy: .public)")
     }
     private var hotKeyShortcut: Shortcut?
 
@@ -244,13 +297,25 @@ final class AppModel: ObservableObject {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
+    private var pollCount = 0
+
+    /// Assigning a @Published property re-renders every view that observes the model, even when
+    /// the value is the same: only assign on change.
     private func poll() {
-        devicePresent = VirtualCameraSink.isDevicePresent
-        if devicePresent { installer.markInstalledIfUnknown() }
-        let c = VirtualCameraSink.readClients()
+        let device = VirtualCameraSink.findDevice()
+        if devicePresent != (device != nil) { devicePresent = device != nil }
+        if device != nil { installer.markInstalledIfUnknown() }
+        let c = device.flatMap(VirtualCameraSink.readClients(device:))
         if c != clients { clients = c }
-        cameraAuthorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        let authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+        if authorized != cameraAuthorized { cameraAuthorized = authorized }
+        // Login item status is an XPC round trip and changes only from System Settings: check every 5 s.
+        if pollCount % 5 == 0 {
+            let login = SMAppService.mainApp.status == .enabled
+            if login != launchAtLogin { launchAtLogin = login }
+        }
+        pollCount += 1
+        refreshSystemEffects()
         updateDemand()
     }
 
@@ -276,14 +341,7 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             if !Task.isCancelled { message = nil }
         }
-        let content = UNMutableNotificationContent()
-        content.title = Brand.name
-        content.body = text
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert]) { granted, _ in
-            guard granted else { return }
-            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-        }
+        notifier.post(message: text)
     }
 
     var consumerName: String? {

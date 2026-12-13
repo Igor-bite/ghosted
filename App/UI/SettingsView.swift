@@ -73,6 +73,8 @@ struct SettingsView: View {
                     }
                 }
                 Toggle("Vanish on “V” gesture (hold 0.5 s)", isOn: $settings.vSignEnabled)
+                Toggle("Notify when I vanish or appear", isOn: Binding(get: { settings.notifyStateChanges },
+                                                                       set: { model.setNotifyStateChanges($0) }))
             } header: {
                 Label("Trigger", systemImage: "bolt.fill")
             }

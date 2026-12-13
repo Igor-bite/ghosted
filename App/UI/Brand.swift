@@ -129,6 +129,18 @@ struct Callout: View {
     }
 }
 
+/// Warning shown while macOS video effects run on Ghosted's own camera feed. Tapping it opens the
+/// system Video Effects panel (apps cannot turn the effects off themselves).
+struct SystemEffectsCallout: View {
+    let effects: [SystemVideoEffect]
+
+    var body: some View {
+        let names = ListFormatter.localizedString(byJoining: effects.map(\.title))
+        Callout(verbatim: String(localized: "macOS video effects are on for Ghosted: \(names). They load the processor and spoil the room snapshot. Click to turn them off."),
+                systemImage: "cpu", tint: .orange)
+    }
+}
+
 /// Small colored status capsule.
 struct StatusPill: View {
     let text: String

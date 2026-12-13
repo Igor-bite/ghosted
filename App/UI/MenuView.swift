@@ -106,6 +106,12 @@ struct MenuView: View {
     }
 
     @ViewBuilder private var notices: some View {
+        if !model.systemEffects.isEmpty {
+            Button { model.showSystemEffectsPanel() } label: {
+                SystemEffectsCallout(effects: model.systemEffects)
+            }
+            .buttonStyle(.plain)
+        }
         if !model.status.hasPlate {
             Button { open(.studio) } label: {
                 Callout(text: "Capture the empty room to enable vanishing.", systemImage: "camera.viewfinder")

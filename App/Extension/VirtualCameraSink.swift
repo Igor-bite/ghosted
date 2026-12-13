@@ -98,8 +98,7 @@ final class VirtualCameraSink {
     }
 
     /// Who is watching Vanish Camera (from the extension's custom property).
-    static func readClients() -> ClientInfo? {
-        guard let device = findDevice() else { return nil }
+    static func readClients(device: CMIOObjectID) -> ClientInfo? {
         var addr = CMIOObjectPropertyAddress(
             mSelector: VanishConstants.clientsPropertySelector,
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
@@ -115,11 +114,10 @@ final class VirtualCameraSink {
         return ClientInfo(encoded: str as String)
     }
 
-    static var isDevicePresent: Bool { findDevice() != nil }
-
     // MARK: - HAL helpers
 
-    private static func findDevice() -> CMIOObjectID? {
+    /// The Vanish Camera device, if the extension is installed and active.
+    static func findDevice() -> CMIOObjectID? {
         var addr = CMIOObjectPropertyAddress(
             mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),

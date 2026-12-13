@@ -12,6 +12,7 @@ final class VSignDetector {
     private var gate = GestureGate(holdDuration: 0.5, cooldown: 2)
     private var lastRun: TimeInterval = -1
     private var lastDetected = false
+    private static let interval: TimeInterval = 0.1
 
     private static let jointMap: [VNHumanHandPoseObservation.JointName: HandJoint] = [
         .wrist: .wrist,
@@ -21,11 +22,12 @@ final class VSignDetector {
         .littleMCP: .littleMCP, .littlePIP: .littlePIP, .littleTip: .littleTip,
     ]
 
-    /// Returns true when the gesture should trigger the effect.
-    func process(_ pixelBuffer: CVPixelBuffer, now: TimeInterval) -> Bool {
-        if now - lastRun >= 0.1 {
+    /// Returns true when the gesture should trigger the effect. `frame` is asked for only when
+    /// detection actually runs, so callers can render it lazily.
+    func process(now: TimeInterval, frame: () -> CVPixelBuffer?) -> Bool {
+        if now - lastRun >= Self.interval {
             lastRun = now
-            lastDetected = detect(pixelBuffer)
+            lastDetected = frame().map(detect) ?? false
         }
         return gate.update(detected: lastDetected, now: now)
     }

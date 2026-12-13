@@ -134,3 +134,15 @@
 "You’re all set" = "Всё готово";
 "macOS installs camera extensions only from the Applications folder." = "macOS устанавливает расширения камеры только из папки «Программы».";
 "Give Ghosted access to the camera" = "Разрешите Ghosted доступ к камере";
+
+/* State notifications */
+"You vanished — the call no longer sees you." = "Вы исчезли — в звонке вас больше не видно.";
+"You’re back on camera." = "Вы снова в кадре.";
+"Notify when I vanish or appear" = "Уведомлять, когда я исчезаю или появляюсь";
+
+/* System video effects */
+"Portrait" = "Портрет";
+"Studio Light" = "Студийный свет";
+"Backgrounds" = "Фоны";
+"Reactions" = "Реакции";
+"macOS video effects are on for Ghosted: %@. They load the processor and spoil the room snapshot. Click to turn them off." = "Для Ghosted включены видеоэффекты macOS: %@. Они нагружают процессор и портят снимок комнаты. Нажмите, чтобы выключить.";

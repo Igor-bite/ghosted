@@ -42,6 +42,7 @@ final class Pipeline {
     private var queue: DispatchQueue { capture.frameQueue }
     private let compositor: Compositor
     private let dust: DustRenderer
+    private let converter: CameraConverter?
     private let segmenter = PersonSegmenter()
     private let sink = VirtualCameraSink()
     private let vSign = VSignDetector()
@@ -54,6 +55,9 @@ final class Pipeline {
     /// Chosen virtual background (output size, GPU-resident), replacing the room snapshot.
     private var virtualBackground: CIImage?
     private var lastPersonMask: CIImage?
+    /// Last rendered frame of a resting state whose output does not depend on the camera
+    /// (vanished over a virtual background or the full room snapshot). Re-sent instead of re-rendered.
+    private var staticFrame: CVPixelBuffer?
     private var running = false
     private var lastFrameTime: CMTime?
     private var snapshot: (frame: CVPixelBuffer, mask: CVPixelBuffer, bounds: Compositor.PersonBounds)?
@@ -69,6 +73,7 @@ final class Pipeline {
         guard let compositor = Compositor(), let dust = DustRenderer(device: compositor.device) else { return nil }
         self.compositor = compositor
         self.dust = dust
+        converter = CameraConverter(device: compositor.device)
         if let p = store.load() {
             plate = p.image
             plateCameraID = p.cameraID
@@ -81,7 +86,9 @@ final class Pipeline {
         t.schedule(deadline: .now() + 0.5, repeating: 1.0)
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            if !self.sink.isConnected { self.sink.connect() }
+            // Keep the extension's sink stream open only while frames flow: an open sink makes the
+            // extension poll for frames continuously.
+            if self.running && !self.sink.isConnected { self.sink.connect() }
             self.debugDump = UserDefaults.standard.bool(forKey: "debugDump")
             self.publishStatus()
         }
@@ -95,6 +102,7 @@ final class Pipeline {
         queue.async {
             self.config = c
             self.sm.duration = c.effectDuration
+            self.staticFrame = nil
         }
     }
 
@@ -110,9 +118,11 @@ final class Pipeline {
                 self.capture.start()
             } else {
                 self.capture.stop()
+                self.sink.disconnect()
                 // Nobody sees the animation: settle into the target state.
                 self.sm.restore(vanished: self.sm.targetHidden)
                 self.snapshot = nil
+                self.staticFrame = nil
             }
             self.publishStatus()
         }
@@ -135,6 +145,7 @@ final class Pipeline {
         queue.async {
             self.virtualBackground = ci
             self.lastPersonMask = nil
+            self.staticFrame = nil
             if ci == nil && self.plate == nil && self.sm.targetHidden { self.sm.restore(vanished: false) }
             self.publishStatus()
         }
@@ -145,6 +156,7 @@ final class Pipeline {
             self.store.delete()
             self.plate = nil
             self.plateCameraID = nil
+            self.staticFrame = nil
             self.sm.restore(vanished: false)
             self.publishStatus()
         }
@@ -186,6 +198,7 @@ final class Pipeline {
         let before = sm.phase
         sm.tick(dt: dt)
         if sm.phase != before {
+            staticFrame = nil
             if sm.phase == .present {
                 capture.setAutoAdjustmentsLocked(false)
                 snapshot = nil
@@ -195,11 +208,44 @@ final class Pipeline {
             if !sm.isAnimating { publishStatus() }
         }
 
-        let camera = compositor.outputImage(from: frame)
-        guard let out = compositor.makeBuffer() else { return }
+        // Vanished over a fixed picture: the output never changes, so send the cached frame.
+        // The camera keeps running only for the gesture trigger and a quick appear; its frame is
+        // converted only when one of those needs it.
+        if sm.phase == .vanished, virtualBackground != nil || (plate != nil && !config.hybridRoom) {
+            if staticFrame == nil, let b = compositor.makeBuffer() {
+                if let bg = virtualBackground {
+                    compositor.render(bg, into: b)
+                } else if let plate {
+                    compositor.render(compositor.correctedPlate(plate), into: b)
+                }
+                staticFrame = b
+            }
+            if let staticFrame {
+                let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+                sink.send(staticFrame, time: hostTime)
+                onFrame?(staticFrame)
+                var converted: CVPixelBuffer?
+                runCameraConsumers(now: hostTime.seconds) {
+                    if converted == nil { converted = self.cameraFrame(frame) }
+                    return converted
+                }
+                return
+            }
+        }
 
-        // Camera frame at output size for Vision, the V gesture and room capture. Rendered on demand.
+        // Camera frame at output size. One GPU pass when the converter handles the format; else Core Image.
         var cameraBuffer: CVPixelBuffer?
+        if let converter, let b = compositor.makeBuffer(), converter.convert(frame, into: b) {
+            cameraBuffer = b
+        }
+        let camera = cameraBuffer.map { CIImage(cvPixelBuffer: $0) } ?? compositor.outputImage(from: frame)
+
+        // Person visible over the real room: the output is the camera frame itself.
+        let passthrough = sm.phase == .present && virtualBackground == nil ? cameraBuffer : nil
+        guard let out = passthrough ?? compositor.makeBuffer() else { return }
+
+        // Camera frame at output size for Vision, the V gesture and room capture. Rendered on demand
+        // when the converter could not produce it.
         func cameraPB() -> CVPixelBuffer? {
             if cameraBuffer == nil, let b = compositor.makeBuffer() {
                 compositor.render(camera, into: b)
@@ -222,7 +268,7 @@ final class Pipeline {
 
         switch sm.phase {
         case .present:
-            compositor.render(live, into: out)
+            if passthrough == nil { compositor.render(live, into: out) }
 
         case .vanished:
             if let bg = virtualBackground {
@@ -239,8 +285,10 @@ final class Pipeline {
         case .vanishing(let p), .appearing(let p):
             let progress: Double
             if case .vanishing = sm.phase { progress = p } else { progress = 1 - p }
-            guard effectivePlate != nil, let lb = compositor.makeBuffer() else { compositor.render(live, into: out); break }
-            compositor.render(live, into: lb)
+            // Live frame as a buffer for the shader: the camera frame itself unless a virtual background is composited.
+            let reuse = virtualBackground == nil ? cameraBuffer : nil
+            guard effectivePlate != nil, let lb = reuse ?? compositor.makeBuffer() else { compositor.render(live, into: out); break }
+            if reuse == nil { compositor.render(live, into: lb) }
             if let style = config.effect.shaderStyle {
                 renderEffect(style, live: live, liveBuffer: lb, camera: camera, rawMask: rawMask, progress: progress, into: out)
             } else {
@@ -255,11 +303,25 @@ final class Pipeline {
 
         // Plain camera output already is the camera frame: reuse it instead of rendering again.
         if cameraBuffer == nil, sm.phase == .present, virtualBackground == nil { cameraBuffer = out }
-        if config.vSignEnabled, let cb = cameraPB(), vSign.process(cb, now: hostTime.seconds) {
+        runCameraConsumers(now: hostTime.seconds, frame: cameraPB)
+    }
+
+    /// Camera frame at output size, BGRA.
+    private func cameraFrame(_ frame: CVPixelBuffer) -> CVPixelBuffer? {
+        guard let b = compositor.makeBuffer() else { return nil }
+        if converter?.convert(frame, into: b) != true {
+            compositor.render(compositor.outputImage(from: frame), into: b)
+        }
+        return b
+    }
+
+    /// V gesture and room capture: both read the plain camera frame at output size, which `frame`
+    /// provides (rendering it if needed).
+    private func runCameraConsumers(now: TimeInterval, frame: () -> CVPixelBuffer?) {
+        if config.vSignEnabled, vSign.process(now: now, frame: frame) {
             DispatchQueue.main.async { self.onGestureTrigger?() }
         }
-
-        if roomFrames != nil, let cb = cameraPB() {
+        if roomFrames != nil, let cb = frame() {
             collectRoomFrame(cb)
         }
     }
@@ -314,6 +376,7 @@ final class Pipeline {
                 if let newPlate {
                     self.plate = newPlate.image
                     self.plateCameraID = newPlate.cameraID
+                    self.staticFrame = nil
                     self.compositor.resetGain()
                 }
                 self.publishStatus()
